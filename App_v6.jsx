@@ -2,7 +2,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import axios from 'axios';
 import './App.css';
 
-const API_URL = 'http://localhost:5001/api';
+const API_URL = 'https://music-discovery-9dgp.onrender.com/api';
 
 const Toast = ({ message, type, onClose }) => {
   useEffect(() => {
