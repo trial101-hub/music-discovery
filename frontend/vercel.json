@@ -1,0 +1,8 @@
+{
+  "rewrites": [
+    {
+      "source": "/api/(.*)",
+      "destination": "https://music-discovery-9dgp.onrender.com/api/$1"
+    }
+  ]
+}
