@@ -2,7 +2,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import axios from 'axios';
 import './App.css';
 
-const API_URL = 'https://music-discovery-9dgp.onrender.com/api';
+const API_URL = process.env.REACT_APP_API_URL || 'http://localhost:5002/api';
 
 const Toast = ({ message, type, onClose }) => {
   useEffect(() => {
@@ -31,32 +31,164 @@ function YouTubePlayer({ videoId, onClose }) {
   );
 }
 
+// ---- Auth Page ----
+function AuthPage({ mode, toggleMode, onLogin, onSignup, loading }) {
+  const [username, setUsername] = useState('');
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+
+  const handleSubmit = (e) => {
+    e.preventDefault();
+    if (mode === 'login') {
+      onLogin(username, password);
+    } else {
+      onSignup(username, email, password);
+    }
+  };
+
+  return (
+    <div className="auth-page">
+      <div className="auth-card">
+        <div className="auth-header">
+          <h1>{mode === 'login' ? 'Welcome Back' : 'Create Account'}</h1>
+          <p>{mode === 'login' ? 'Sign in to your music library' : 'Join MusicBox to save your favorites, history, and YouTube tracks'}</p>
+        </div>
+
+        <form onSubmit={handleSubmit} className="auth-form">
+          {mode === 'signup' && (
+            <>
+              <div className="auth-input-group">
+                <label>Username</label>
+                <input type="text" value={username} onChange={(e) => setUsername(e.target.value)} required />
+              </div>
+              <div className="auth-input-group">
+                <label>Email</label>
+                <input type="email" value={email} onChange={(e) => setEmail(e.target.value)} required />
+              </div>
+            </>
+          )}
+          <div className="auth-input-group">
+            <label>{mode === 'login' ? 'Username or Email' : 'Password'}</label>
+            <input type={mode === 'login' ? 'text' : 'password'} value={username && mode === 'login' ? username : ''} onChange={(e) => { if (mode === 'login') setUsername(e.target.value); else setPassword(e.target.value); }} required />
+          </div>
+          <div className="auth-input-group">
+            <label>Password</label>
+            <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} required />
+          </div>
+          <button type="submit" className="auth-btn" disabled={loading}>
+            {loading ? 'Please wait...' : (mode === 'login' ? 'Sign In' : 'Create Account')}
+          </button>
+        </form>
+
+        <div className="auth-footer">
+          {mode === 'login'
+            ? <span>Don't have an account? <button type="button" onClick={toggleMode} className="auth-link">Sign up</button></span>
+            : <span>Already have an account? <button type="button" onClick={toggleMode} className="auth-link">Sign in</button></span>}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function App() {
-  const [currentView, setCurrentView] = useState('home');
+  // ---- Auth state ----
+  const [user, setUser] = useState(null);
+  const [token, setToken] = useState(localStorage.getItem('ml_token') || null);
+  const [authMode, setAuthMode] = useState('login'); // 'login' | 'signup'
+  const [authLoading, setAuthLoading] = useState(false);
+
+  // ---- App data state ----
   const [tracks, setTracks] = useState([]);
   const [recents, setRecents] = useState([]);
   const [suggestions, setSuggestions] = useState([]);
   const [favorites, setFavorites] = useState([]);
+  const [youtubeFavorites, setYoutubeFavorites] = useState([]);
+  const [mostPlayed, setMostPlayed] = useState([]);
   const [searchQuery, setSearchQuery] = useState('');
   const [searchResults, setSearchResults] = useState(null);
-  
+
   const [currentTrack, setCurrentTrack] = useState(null);
   const [isPlaying, setIsPlaying] = useState(false);
   const [volume, setVolume] = useState(1);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
-  
+
   const [toast, setToast] = useState(null);
   const [stats, setStats] = useState(null);
   const [isLoading, setIsLoading] = useState(false);
   const [youtubeVideoId, setYoutubeVideoId] = useState(null);
   const [selectedTrackForDetails, setSelectedTrackForDetails] = useState(null);
-  
+
   const audioRef = useRef(null);
 
+  // ---- Auth headers ----
+  const authHeaders = token ? { Authorization: `Bearer ${token}` } : {};
+
+  // ---- Auth functions ----
+  const handleLogin = async (username, password) => {
+    setAuthLoading(true);
+    try {
+      const res = await axios.post(`${API_URL}/auth/login`, { username, password });
+      localStorage.setItem('ml_token', res.data.token);
+      setToken(res.data.token);
+      setUser(res.data.user);
+      setAuthMode('login');
+      await loadAllData();
+    } catch (err) {
+      showToast(err.response?.data?.error || 'Login failed', 'error');
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
+  const handleSignup = async (username, email, password) => {
+    setAuthLoading(true);
+    try {
+      const res = await axios.post(`${API_URL}/auth/register`, { username, email, password });
+      localStorage.setItem('ml_token', res.data.token);
+      setToken(res.data.token);
+      setUser(res.data.user);
+      setAuthMode('login');
+      await loadAllData();
+    } catch (err) {
+      showToast(err.response?.data?.error || 'Signup failed', 'error');
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
+  const handleLogout = () => {
+    localStorage.removeItem('ml_token');
+    setToken(null);
+    setUser(null);
+    setTracks([]);
+    setRecents([]);
+    setSuggestions([]);
+    setFavorites([]);
+    setYoutubeFavorites([]);
+    setMostPlayed([]);
+  };
+
+  // ---- Check existing session on load ----
   useEffect(() => {
-    loadAllData();
-  }, []);
+    if (token) {
+      axios.get(`${API_URL}/auth/me`, { headers: authHeaders })
+        .then(res => {
+          setUser(res.data.user);
+        })
+        .catch(() => {
+          localStorage.removeItem('ml_token');
+          setToken(null);
+        });
+    }
+  }, [token]);
+
+  // ---- Data loading ----
+  useEffect(() => {
+    if (user) {
+      loadAllData();
+    }
+  }, [user]);
 
   const loadAllData = async () => {
     setIsLoading(true);
@@ -66,6 +198,8 @@ function App() {
         loadRecents(),
         loadSuggestions(),
         loadFavorites(),
+        loadYoutubeFavorites(),
+        loadMostPlayed(),
         loadStats()
       ]);
     } catch (err) {
@@ -75,13 +209,13 @@ function App() {
   };
 
   const loadTracks = async () => {
-    const res = await axios.get(`${API_URL}/tracks`);
+    const res = await axios.get(`${API_URL}/tracks`, { headers: authHeaders });
     setTracks(res.data);
   };
 
   const loadRecents = async () => {
     try {
-      const res = await axios.get(`${API_URL}/recents`);
+      const res = await axios.get(`${API_URL}/recents`, { headers: authHeaders });
       setRecents(res.data);
     } catch (err) {
       setRecents([]);
@@ -90,7 +224,7 @@ function App() {
 
   const loadSuggestions = async () => {
     try {
-      const res = await axios.get(`${API_URL}/suggestions`);
+      const res = await axios.get(`${API_URL}/suggestions`, { headers: authHeaders });
       setSuggestions(res.data);
     } catch (err) {
       setSuggestions([]);
@@ -99,15 +233,33 @@ function App() {
 
   const loadFavorites = async () => {
     try {
-      const res = await axios.get(`${API_URL}/favorites`);
+      const res = await axios.get(`${API_URL}/favorites`, { headers: authHeaders });
       setFavorites(res.data);
     } catch (err) {
       setFavorites([]);
     }
   };
 
+  const loadYoutubeFavorites = async () => {
+    try {
+      const res = await axios.get(`${API_URL}/youtube-favorites`, { headers: authHeaders });
+      setYoutubeFavorites(res.data);
+    } catch (err) {
+      setYoutubeFavorites([]);
+    }
+  };
+
+  const loadMostPlayed = async () => {
+    try {
+      const res = await axios.get(`${API_URL}/user/most-played`, { headers: authHeaders });
+      setMostPlayed(res.data);
+    } catch (err) {
+      setMostPlayed([]);
+    }
+  };
+
   const loadStats = async () => {
-    const res = await axios.get(`${API_URL}/stats`);
+    const res = await axios.get(`${API_URL}/stats`, { headers: authHeaders });
     setStats(res.data);
   };
 
@@ -115,8 +267,8 @@ function App() {
     setToast({ message, type });
   };
 
+  // ---- Playback functions ----
   const playTrack = (track) => {
-    // Add playUrl if not present (convert filePath to API endpoint)
     const trackWithUrl = {
       ...track,
       playUrl: track.playUrl || `${API_URL}/play/${track.id}`
@@ -148,24 +300,61 @@ function App() {
 
   const toggleFavorite = async (trackId, isFav) => {
     try {
-      await axios.post(`${API_URL}/tracks/${trackId}/favorite`, { isFavorite: !isFav });
+      await axios.post(`${API_URL}/tracks/${trackId}/favorite`, { isFavorite: !isFav }, { headers: authHeaders });
       await loadFavorites();
       await loadTracks();
-      showToast(isFav ? '💔 Removed from favorites' : '❤️ Added to favorites');
+      showToast(!isFav ? '❤️ Added to favorites' : '💔 Removed from favorites');
     } catch (err) {
       showToast('Error updating favorite', 'error');
     }
   };
 
+  const skipTrack = async (track) => {
+    try {
+      await axios.get(`${API_URL}/skip/${track.id}`, { headers: authHeaders });
+      showToast(`⏭ Skipped ${track.title}`);
+    } catch (err) {
+      showToast('Error skipping track', 'error');
+    }
+  };
+
+  // ---- YouTube favorites ----
+  const addYoutubeFavorite = (track) => {
+    axios.post(`${API_URL}/youtube-favorites`, {
+      youtubeVideoId: track.id,
+      title: track.title,
+      artist: track.artist,
+      thumbnail: track.coverArt
+    }, { headers: authHeaders })
+      .then(() => {
+        loadYoutubeFavorites();
+        showToast('✅ Added to YouTube favorites');
+      })
+      .catch(() => showToast('Error adding to YouTube favorites', 'error'));
+  };
+
+  const removeYoutubeFavorite = (videoId) => {
+    axios.delete(`${API_URL}/youtube-favorites/${videoId}`, { headers: authHeaders })
+      .then(() => {
+        loadYoutubeFavorites();
+        showToast('🗑️ Removed from YouTube favorites');
+      })
+      .catch(() => showToast('Error removing from YouTube favorites', 'error'));
+  };
+
+  const isYoutubeFavorited = (videoId) => {
+    return youtubeFavorites.some(f => f.youtubeVideoId === videoId);
+  };
+
+  // ---- Search ----
   const handleSearch = async () => {
     if (!searchQuery.trim()) {
       setSearchResults(null);
       return;
     }
-
     setIsLoading(true);
     try {
-      const res = await axios.get(`${API_URL}/search-everywhere`, { params: { query: searchQuery } });
+      const res = await axios.get(`${API_URL}/search-everywhere`, { params: { query: searchQuery }, headers: authHeaders });
       setSearchResults(res.data);
       setCurrentView('search');
     } catch (err) {
@@ -177,13 +366,11 @@ function App() {
   const handleUpload = async (e) => {
     const file = e.target.files[0];
     if (!file) return;
-
     setIsLoading(true);
     const formData = new FormData();
     formData.append('file', file);
-
     try {
-      await axios.post(`${API_URL}/upload`, formData);
+      await axios.post(`${API_URL}/upload`, formData, { headers: authHeaders });
       await loadTracks();
       await loadSuggestions();
       showToast(`✅ "${file.name}" uploaded`);
@@ -219,6 +406,25 @@ function App() {
     return `${mins}:${secs.toString().padStart(2, '0')}`;
   };
 
+  // ---- View state ----
+  const [currentView, setCurrentView] = useState('home');
+
+  // ---- Not authenticated: show login/signup ----
+  if (!user) {
+    return (
+      <div className="App">
+        <AuthPage
+          mode={authMode}
+          toggleMode={() => setAuthMode(authMode === 'login' ? 'signup' : 'login')}
+          onLogin={handleLogin}
+          onSignup={handleSignup}
+          loading={authLoading}
+        />
+      </div>
+    );
+  }
+
+  // ---- Authenticated: main app ----
   if (youtubeVideoId) {
     return <YouTubePlayer videoId={youtubeVideoId} onClose={() => setYoutubeVideoId(null)} />;
   }
@@ -230,6 +436,8 @@ function App() {
         <aside className="spotify-left">
           <div className="left-header">
             <h2>🎵 MusicBox</h2>
+            <p className="user-greeting">Hello, {user.username}</p>
+            <button onClick={handleLogout} className="btn-logout">Log out</button>
           </div>
 
           <nav className="left-nav">
@@ -248,9 +456,9 @@ function App() {
           </nav>
 
           <div className="left-section">
-            <h4>Recently Played</h4>
+            <h4>Your Most Played</h4>
             <div className="recent-artists">
-              {recents.slice(0, 5).map((track) => (
+              {mostPlayed.slice(0, 5).map((track) => (
                 <div key={track.id} className="recent-item" onClick={() => playTrack(track)}>
                   {track.coverArt ? (
                     <img src={track.coverArt} alt={track.artist} />
@@ -282,11 +490,11 @@ function App() {
           {/* Top Bar */}
           <div className="top-bar">
             <div className="search-box">
-              <input 
-                type="text" 
-                value={searchQuery} 
-                onChange={(e) => setSearchQuery(e.target.value)} 
-                onKeyPress={(e) => e.key === 'Enter' && handleSearch()} 
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                onKeyPress={(e) => e.key === 'Enter' && handleSearch()}
                 placeholder="What do you want to play?"
                 className="search-input-top"
               />
@@ -298,35 +506,16 @@ function App() {
           <div className="center-content">
             {currentView === 'home' && !searchResults && (
               <>
+                {/* Section 1: Your Most Played */}
                 <section className="recommendation-section">
                   <div className="section-header">
-                    <h3>More Like Your Recently Played</h3>
+                    <h3>Your Most Played</h3>
                     <a href="#" className="show-all">Show all</a>
                   </div>
                   <div className="recommendation-grid">
-                    {recents.slice(0, 1).map((track) => (
-                      <div key={track.id} className="recommendation-item">
-                        <div className="rec-artist-name">{track.artist}</div>
-                        {track.coverArt ? (
-                          <img src={track.coverArt} alt={track.artist} />
-                        ) : (
-                          <div className="rec-placeholder">🎵</div>
-                        )}
-                        <div className="rec-overlay">
-                          <button onClick={() => playTrack(track)} className="play-btn-rec">▶</button>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </section>
-
-                <section className="recommendation-section">
-                  <div className="section-header">
-                    <h3>Suggested For You</h3>
-                    <a href="#" className="show-all">Show all</a>
-                  </div>
-                  <div className="recommendation-grid">
-                    {suggestions.slice(0, 6).map((track) => (
+                    {mostPlayed.length === 0 ? (
+                      <p className="empty">Play some tracks to see your most played here.</p>
+                    ) : mostPlayed.slice(0, 6).map((track) => (
                       <div key={track.id} className="track-rec-card">
                         {track.coverArt ? (
                           <img src={track.coverArt} alt={track.title} />
@@ -335,6 +524,7 @@ function App() {
                         )}
                         <div className="rec-overlay">
                           <button onClick={() => playTrack(track)} className="play-btn-rec">▶</button>
+                          <span className="play-count">{track.playCount || 1} plays</span>
                         </div>
                         <h4>{track.title}</h4>
                         <p>{track.artist}</p>
@@ -343,13 +533,16 @@ function App() {
                   </div>
                 </section>
 
+                {/* Section 2: Suggested For You */}
                 <section className="recommendation-section">
                   <div className="section-header">
-                    <h3>Your Uploads</h3>
+                    <h3>Suggested For You</h3>
                     <a href="#" className="show-all">Show all</a>
                   </div>
                   <div className="recommendation-grid">
-                    {tracks.slice(0, 6).map((track) => (
+                    {suggestions.length === 0 ? (
+                      <p className="empty">Play some tracks to get personalized suggestions.</p>
+                    ) : suggestions.slice(0, 6).map((track) => (
                       <div key={track.id} className="track-rec-card">
                         {track.coverArt ? (
                           <img src={track.coverArt} alt={track.title} />
@@ -358,6 +551,76 @@ function App() {
                         )}
                         <div className="rec-overlay">
                           <button onClick={() => playTrack(track)} className="play-btn-rec">▶</button>
+                          <button onClick={() => downloadTrack(track)} className="action-btn">⬇</button>
+                          <button onClick={() => skipTrack(track)} className="skip-btn">⏭</button>
+                        </div>
+                        <h4>{track.title}</h4>
+                        <p>{track.artist}</p>
+                      </div>
+                    ))}
+                  </div>
+                </section>
+
+                {/* Section 3: Your YouTube Favorites */}
+                <section className="recommendation-section">
+                  <div className="section-header">
+                    <h3>Your YouTube Favorites</h3>
+                    <a href="#" className="show-all">Show all</a>
+                  </div>
+                  <div className="recommendation-grid">
+                    {youtubeFavorites.length === 0 ? (
+                      <p className="empty">Search for YouTube tracks and add them to your favorites.</p>
+                    ) : youtubeFavorites.slice(0, 6).map((track) => {
+                      const videoId = track.youtubeVideoId;
+                      return (
+                        <div key={track.id} className="track-rec-card">
+                          {track.thumbnail ? (
+                            <img src={track.thumbnail} alt={track.title} />
+                          ) : (
+                            <div className="rec-placeholder">🎵</div>
+                          )}
+                          <div className="rec-overlay">
+                            <button
+                              onClick={() => playYouTube({ ...track, externalUrl: `https://www.youtube.com/watch?v=${videoId}` })}
+                              className="play-btn-rec"
+                            >
+                              ▶
+                            </button>
+                            <button
+                              onClick={() => removeYoutubeFavorite(videoId)}
+                              className={`action-btn ${isYoutubeFavorited(videoId) ? 'favorited' : ''}`}
+                            >
+                              ❤️
+                            </button>
+                          </div>
+                          <h4>{track.title}</h4>
+                          <p>{track.artist || 'YouTube'}</p>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </section>
+
+                {/* Section 4: Your Uploads */}
+                <section className="recommendation-section">
+                  <div className="section-header">
+                    <h3>Your Uploads</h3>
+                    <a href="#" className="show-all">Show all</a>
+                  </div>
+                  <div className="recommendation-grid">
+                    {tracks.length === 0 ? (
+                      <p className="empty">Upload your first song to get started!</p>
+                    ) : tracks.slice(0, 6).map((track) => (
+                      <div key={track.id} className="track-rec-card">
+                        {track.coverArt ? (
+                          <img src={track.coverArt} alt={track.title} />
+                        ) : (
+                          <div className="rec-placeholder">🎵</div>
+                        )}
+                        <div className="rec-overlay">
+                          <button onClick={() => playTrack(track)} className="play-btn-rec">▶</button>
+                          <button onClick={() => downloadTrack(track)} className="action-btn">⬇</button>
+                          <button onClick={() => skipTrack(track)} className="skip-btn">⏭</button>
                         </div>
                         <h4>{track.title}</h4>
                         <p>{track.artist}</p>
@@ -373,7 +636,7 @@ function App() {
                 <div className="search-results-header">
                   <h2>Results for "{searchQuery}"</h2>
                 </div>
-                
+
                 {[...searchResults.local, ...searchResults.spotify, ...searchResults.youtube].length === 0 ? (
                   <p className="empty">No results found</p>
                 ) : (
@@ -386,25 +649,40 @@ function App() {
                     </div>
 
                     <div className="recommendation-grid">
-                      {[...searchResults.local, ...searchResults.spotify, ...searchResults.youtube].map((track, idx) => (
-                        <div key={`${track.source}-${idx}`} className="track-rec-card">
-                          {track.coverArt ? (
-                            <img src={track.coverArt} alt={track.title} />
-                          ) : (
-                            <div className="rec-placeholder">🎵</div>
-                          )}
-                          <div className="rec-overlay">
-                            {track.source === 'youtube' ? (
-                              <button onClick={() => playYouTube(track)} className="play-btn-rec">▶</button>
+                      {[...searchResults.local, ...searchResults.spotify, ...searchResults.youtube].map((track, idx) => {
+                        const isYtFav = track.source === 'youtube' && isYoutubeFavorited(track.id);
+                        return (
+                          <div key={`${track.source}-${idx}`} className="track-rec-card">
+                            {track.coverArt ? (
+                              <img src={track.coverArt} alt={track.title} />
                             ) : (
-                              <button onClick={() => playTrack(track)} className="play-btn-rec">▶</button>
+                              <div className="rec-placeholder">🎵</div>
                             )}
+                            <div className="rec-overlay">
+                              {track.source === 'youtube' ? (
+                                <>
+                                  <button onClick={() => playYouTube(track)} className="play-btn-rec">▶</button>
+                                  <button
+                                    onClick={() => isYtFav ? removeYoutubeFavorite(track.id) : addYoutubeFavorite(track)}
+                                    className={`action-btn ${isYtFav ? 'favorited' : ''}`}
+                                  >
+                                    {isYtFav ? '❤️' : '💙'}
+                                  </button>
+                                </>
+                              ) : (
+                                <>
+                                  <button onClick={() => playTrack(track)} className="play-btn-rec">▶</button>
+                                  <button onClick={() => downloadTrack(track)} className="action-btn">⬇</button>
+                                  <button onClick={() => skipTrack(track)} className="skip-btn">⏭</button>
+                                </>
+                              )}
+                            </div>
+                            <h4>{track.title}</h4>
+                            <p>{track.artist}</p>
+                            <span className="source-badge">{track.source}</span>
                           </div>
-                          <h4>{track.title}</h4>
-                          <p>{track.artist}</p>
-                          <span className="source-badge">{track.source}</span>
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   </>
                 )}
@@ -428,6 +706,7 @@ function App() {
                         <div className="rec-overlay">
                           <button onClick={() => playTrack(track)} className="play-btn-rec">▶</button>
                           <button onClick={() => downloadTrack(track)} className="action-btn">⬇</button>
+                          <button onClick={() => skipTrack(track)} className="skip-btn">⏭</button>
                         </div>
                         <h4>{track.title}</h4>
                         <p>{track.artist}</p>
@@ -455,6 +734,8 @@ function App() {
                         <div className="rec-overlay">
                           <button onClick={() => playTrack(track)} className="play-btn-rec">▶</button>
                           <button onClick={() => downloadTrack(track)} className="action-btn">⬇</button>
+                          <button onClick={() => toggleFavorite(track.id, true)} className="action-btn">❤️</button>
+                          <button onClick={() => skipTrack(track)} className="skip-btn">⏭</button>
                         </div>
                         <h4>{track.title}</h4>
                         <p>{track.artist}</p>
@@ -487,7 +768,7 @@ function App() {
                     allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
                     allowFullScreen
                   ></iframe>
-                  
+
                   <div className="now-playing-info">
                     <h3>{selectedTrackForDetails.title}</h3>
                     <p className="artist">{selectedTrackForDetails.artist}</p>
@@ -498,6 +779,12 @@ function App() {
                     <a href={selectedTrackForDetails.externalUrl} target="_blank" rel="noopener noreferrer" className="btn-action-now">
                       🔗 Open on YouTube
                     </a>
+                    <button
+                      onClick={() => isYoutubeFavorited(selectedTrackForDetails.id) ? removeYoutubeFavorite(selectedTrackForDetails.id) : addYoutubeFavorite(selectedTrackForDetails)}
+                      className={`btn-action-now ${isYoutubeFavorited(selectedTrackForDetails.id) ? 'favorited' : ''}`}
+                    >
+                      {isYoutubeFavorited(selectedTrackForDetails.id) ? '❤️ Favorited' : '💙 Add to YT Favs'}
+                    </button>
                   </div>
                 </div>
               ) : (
@@ -508,7 +795,7 @@ function App() {
                     ) : (
                       <div className="art-placeholder-large">🎵</div>
                     )}
-                    
+
                     <div className="now-playing-info">
                       <h3>{selectedTrackForDetails.title}</h3>
                       <p className="artist">{selectedTrackForDetails.artist}</p>
@@ -578,18 +865,18 @@ function App() {
 
           <div className="playback-controls">
             <span className="time">{formatTime(currentTime)}</span>
-            <input 
-              type="range" 
-              min="0" 
-              max={duration || 0} 
-              value={currentTime} 
-              onChange={(e) => { 
+            <input
+              type="range"
+              min="0"
+              max={duration || 0}
+              value={currentTime}
+              onChange={(e) => {
                 if (audioRef.current) {
                   audioRef.current.currentTime = parseFloat(e.target.value);
                   setCurrentTime(parseFloat(e.target.value));
                 }
-              }} 
-              className="progress-bar" 
+              }}
+              className="progress-bar"
             />
             <span className="time">{formatTime(duration)}</span>
           </div>
@@ -599,26 +886,26 @@ function App() {
               {isPlaying ? '⏸' : '▶'}
             </button>
             <span className="volume-label">🔊</span>
-            <input 
-              type="range" 
-              min="0" 
-              max="1" 
-              step="0.1" 
-              value={volume} 
-              onChange={(e) => { 
+            <input
+              type="range"
+              min="0"
+              max="1"
+              step="0.1"
+              value={volume}
+              onChange={(e) => {
                 const vol = parseFloat(e.target.value);
-                setVolume(vol); 
-                if (audioRef.current) audioRef.current.volume = vol; 
-              }} 
-              className="volume-slider" 
+                setVolume(vol);
+                if (audioRef.current) audioRef.current.volume = vol;
+              }}
+              className="volume-slider"
             />
           </div>
 
-          <audio 
-            ref={audioRef} 
-            src={currentTrack.playUrl} 
-            onTimeUpdate={(e) => setCurrentTime(e.target.currentTime)} 
-            onLoadedMetadata={(e) => setDuration(e.target.duration)} 
+          <audio
+            ref={audioRef}
+            src={currentTrack.playUrl}
+            onTimeUpdate={(e) => setCurrentTime(e.target.currentTime)}
+            onLoadedMetadata={(e) => setDuration(e.target.duration)}
             onEnded={() => setIsPlaying(false)}
             onCanPlay={() => {
               if (isPlaying) audioRef.current.play();

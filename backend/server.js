@@ -6,18 +6,20 @@ const cors = require('cors');
 const path = require('path');
 const fs = require('fs');
 const { v4: uuidv4 } = require('uuid');
+const crypto = require('crypto');
 const { parseFile } = require('music-metadata');
 const sqlite3 = require('sqlite3').verbose();
 const axios = require('axios');
 
 const app = express();
-const PORT = process.env.PORT || 5001;
+const PORT = process.env.PORT || 5002;
 
 app.use(cors());
 app.use(express.json({ limit: '50mb' }));
 app.use(fileUpload({ limits: { fileSize: 500 * 1024 * 1024 } }));
 
-const db = new sqlite3.Database('./music_library.db', (err) => {
+const dbPath = path.join(__dirname, 'music_library.db');
+const db = new sqlite3.Database(dbPath, (err) => {
   if (err) console.error('DB Error:', err);
   else console.log('✅ Connected to SQLite');
 });
@@ -111,6 +113,62 @@ const initDB = () => {
     `);
 
     db.run(`
+      CREATE TABLE IF NOT EXISTS users (
+        id TEXT PRIMARY KEY,
+        username TEXT UNIQUE NOT NULL,
+        email TEXT UNIQUE NOT NULL,
+        password_hash TEXT NOT NULL,
+        createdAt TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      )
+    `);
+
+    db.run(`
+      CREATE TABLE IF NOT EXISTS sessions (
+        id TEXT PRIMARY KEY,
+        userId TEXT NOT NULL,
+        expiresAt TIMESTAMP NOT NULL,
+        createdAt TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        FOREIGN KEY(userId) REFERENCES users(id)
+      )
+    `);
+
+    db.run(`
+      CREATE TABLE IF NOT EXISTS user_youtube_favorites (
+        id TEXT PRIMARY KEY,
+        userId TEXT NOT NULL,
+        youtubeVideoId TEXT NOT NULL,
+        title TEXT,
+        artist TEXT,
+        thumbnail TEXT,
+        addedAt TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        FOREIGN KEY(userId) REFERENCES users(id),
+        UNIQUE(userId, youtubeVideoId)
+      )
+    `);
+
+    db.run(`
+      CREATE TABLE IF NOT EXISTS user_favorites (
+        id TEXT PRIMARY KEY,
+        userId TEXT NOT NULL,
+        trackId TEXT NOT NULL,
+        addedAt TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        FOREIGN KEY(userId) REFERENCES users(id),
+        FOREIGN KEY(trackId) REFERENCES tracks(id),
+        UNIQUE(userId, trackId)
+      )
+    `);
+
+    db.run(`
+      CREATE TABLE IF NOT EXISTS playback_events (
+        id TEXT PRIMARY KEY,
+        trackId TEXT,
+        userId TEXT,
+        event TEXT NOT NULL,
+        ts TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      )
+    `);
+
+    db.run(`
       CREATE TABLE IF NOT EXISTS equalizer (
         id TEXT PRIMARY KEY,
         bass REAL DEFAULT 0,
@@ -145,10 +203,221 @@ const initDB = () => {
 
 initDB();
 
+// Migration: add userId column to existing playback_events table
+db.run(`ALTER TABLE playback_events ADD COLUMN userId TEXT`, (err) => {
+  if (err && !err.message.includes('duplicate column')) {
+    // Column already exists or other error — ignore
+  }
+});
+
+// Migration: add googleId column to existing users table
+db.run(`ALTER TABLE users ADD COLUMN googleId TEXT UNIQUE`, (err) => {
+  if (err && !err.message.includes('duplicate column')) {
+    // Column already exists or other error — ignore
+  }
+});
+
+// Record a playback event (play, skip, etc.)
+const recordPlayback = (trackId, event, userId = null) => {
+  db.run(
+    `INSERT INTO playback_events (id, trackId, userId, event) VALUES (?, ?, ?, ?)`,
+    [uuidv4(), trackId, userId, event]
+  );
+};
+
 const uploadsDir = path.join(__dirname, '../uploads');
 if (!fs.existsSync(uploadsDir)) {
   fs.mkdirSync(uploadsDir, { recursive: true });
 }
+
+// Password hashing helpers
+const hashPassword = (password) => {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const hash = crypto.pbkdf2Sync(password, salt, 100000, 64, 'sha512').toString('hex');
+  return `${salt}:${hash}`;
+};
+
+const comparePassword = (password, stored) => {
+  const [salt, hash] = stored.split(':');
+  const verifyHash = crypto.pbkdf2Sync(password, salt, 100000, 64, 'sha512').toString('hex');
+  return verifyHash === hash;
+};
+
+// Auth middleware: attaches req.userId and req.user from session token
+const authenticate = (req, res, next) => {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    return res.status(401).json({ error: 'Authentication required' });
+  }
+  const token = authHeader.substring(7);
+  db.get(
+    `SELECT s.userId, u.username, u.email FROM sessions s JOIN users u ON u.id = s.userId WHERE s.id = ? AND s.expiresAt > CURRENT_TIMESTAMP`,
+    [token],
+    (err, row) => {
+      if (err || !row) return res.status(401).json({ error: 'Invalid or expired session' });
+      req.userId = row.userId;
+      req.user = { id: row.userId, username: row.username, email: row.email };
+      next();
+    }
+  );
+};
+
+// Optional auth: attaches user if available, doesn't require it
+const optionalAuth = (req, res, next) => {
+  const authHeader = req.headers.authorization;
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    const token = authHeader.substring(7);
+    db.get(
+      `SELECT s.userId, u.username, u.email FROM sessions s JOIN users u ON u.id = s.userId WHERE s.id = ? AND s.expiresAt > CURRENT_TIMESTAMP`,
+      [token],
+      (err, row) => {
+        if (!err && row) {
+          req.userId = row.userId;
+          req.user = { id: row.userId, username: row.username, email: row.email };
+        }
+        next();
+      }
+    );
+  } else {
+    next();
+  }
+};
+
+// AUTH ENDPOINTS
+app.post('/api/auth/register', (req, res) => {
+  const { username, email, password } = req.body;
+  if (!username || !email || !password) {
+    return res.status(400).json({ error: 'Username, email, and password required' });
+  }
+  const id = uuidv4();
+  const passwordHash = hashPassword(password);
+  db.run(
+    `INSERT INTO users (id, username, email, password_hash) VALUES (?, ?, ?, ?)`,
+    [id, username, email, passwordHash],
+    function (err) {
+      if (err) {
+        if (err.message.includes('UNIQUE')) {
+          return res.status(400).json({ error: 'Username or email already exists' });
+        }
+        return res.status(500).json({ error: err.message });
+      }
+      const token = uuidv4();
+      const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+      db.run(
+        `INSERT INTO sessions (id, userId, expiresAt) VALUES (?, ?, ?)`,
+        [token, id, expiresAt],
+        (err2) => {
+          if (err2) return res.status(500).json({ error: err2.message });
+          res.json({ token, user: { id, username, email } });
+        }
+      );
+    }
+  );
+});
+
+app.post('/api/auth/login', (req, res) => {
+  const { username, password } = req.body;
+  if (!username || !password) {
+    return res.status(400).json({ error: 'Username and password required' });
+  }
+  db.get(`SELECT * FROM users WHERE username = ? OR email = ?`, [username, username], (err, user) => {
+    if (err || !user) return res.status(401).json({ error: 'Invalid credentials' });
+    if (!comparePassword(password, user.password_hash)) {
+      return res.status(401).json({ error: 'Invalid credentials' });
+    }
+    const token = uuidv4();
+    const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+    db.run(
+      `INSERT INTO sessions (id, userId, expiresAt) VALUES (?, ?, ?)`,
+      [token, user.id, expiresAt],
+      (err2) => {
+        if (err2) return res.status(500).json({ error: err2.message });
+        res.json({ token, user: { id: user.id, username: user.username, email: user.email } });
+      }
+    );
+  });
+});
+
+// Helper: create session and respond with token + user
+const createSessionAndRespond = (res, userId, userData) => {
+  const token = uuidv4();
+  const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+  db.run(
+    `INSERT INTO sessions (id, userId, expiresAt) VALUES (?, ?, ?)`,
+    [token, userId, expiresAt],
+    (err2) => {
+      if (err2) return res.status(500).json({ error: err2.message });
+      res.json({ token, user: userData });
+    }
+  );
+};
+
+app.post('/api/auth/logout', authenticate, (req, res) => {
+  const authHeader = req.headers.authorization;
+  const token = authHeader.substring(7);
+  db.run(`DELETE FROM sessions WHERE id = ?`, [token], (err) => {
+    if (err) return res.status(500).json({ error: err.message });
+    res.json({ success: true });
+  });
+});
+
+app.get('/api/auth/me', authenticate, (req, res) => {
+  res.json({ user: req.user });
+});
+
+// GOOGLE OAUTH ENDPOINT
+app.post('/api/auth/google', async (req, res) => {
+  const { credential } = req.body;
+  if (!credential) return res.status(400).json({ error: 'Google credential required' });
+
+  try {
+    // Verify the Google ID token
+    const tokenRes = await axios.get(`https://oauth2.googleapis.com/tokeninfo?id_token=${credential}`);
+    const payload = tokenRes.data;
+
+    const googleId = payload.sub;
+    const email = payload.email;
+    const name = payload.name || email.split('@')[0];
+    const picture = payload.picture;
+
+    if (!googleId || !email) {
+      return res.status(400).json({ error: 'Invalid Google token' });
+    }
+
+    // Find existing user by googleId or email
+    db.get(`SELECT * FROM users WHERE googleId = ? OR email = ?`, [googleId, email], (err, user) => {
+      if (err) return res.status(500).json({ error: err.message });
+
+      const userId = user ? user.id : uuidv4();
+      const isNewUser = !user;
+
+      if (isNewUser) {
+        // Create new user from Google profile
+        const username = name.replace(/\s+/g, '').toLowerCase() || email.split('@')[0];
+        db.run(
+          `INSERT INTO users (id, username, email, password_hash, googleId) VALUES (?, ?, ?, ?, ?)`,
+          [userId, username, email, '', googleId],
+          (insertErr) => {
+            if (insertErr) return res.status(500).json({ error: insertErr.message });
+            createSessionAndRespond(res, userId, { id: userId, username, email, googleId, picture });
+          }
+        );
+      } else {
+        // Update googleId if not set
+        if (!user.googleId) {
+          db.run(`UPDATE users SET googleId = ? WHERE id = ?`, [googleId, user.id], (updateErr) => {
+            if (updateErr) return res.status(500).json({ error: updateErr.message });
+            createSessionAndRespond(res, userId, { id: user.id, username: user.username, email: user.email, googleId, picture });
+          });
+        } else {
+          createSessionAndRespond(res, userId, { id: user.id, username: user.username, email: user.email, googleId: user.googleId, picture });
+        }
+      }
+    });
+  } catch (err) {
+    res.status(401).json({ error: 'Invalid Google token' });
+  }
+});
 
 // MULTI-SOURCE SEARCH ENDPOINT
 app.get('/api/search-everywhere', async (req, res) => {
@@ -366,12 +635,13 @@ app.get('/api/tracks', (req, res) => {
   });
 });
 
-app.get('/api/stream/:trackId', (req, res) => {
+app.get('/api/stream/:trackId', authenticate, (req, res) => {
   db.get(`SELECT * FROM tracks WHERE id = ?`, [req.params.trackId], (err, row) => {
     if (err || !row) return res.status(404).json({ error: 'Track not found' });
 
     db.run(`UPDATE tracks SET playCount = playCount + 1, lastPlayed = CURRENT_TIMESTAMP WHERE id = ?`, [req.params.trackId]);
     db.run(`INSERT INTO recentlyPlayed (trackId) VALUES (?)`, [req.params.trackId]);
+    recordPlayback(req.params.trackId, 'play', req.userId);
 
     res.setHeader('Content-Type', 'audio/mpeg');
     res.sendFile(row.filePath);
@@ -394,26 +664,51 @@ app.delete('/api/tracks/:trackId', (req, res) => {
   });
 });
 
-app.post('/api/tracks/:trackId/favorite', (req, res) => {
+app.post('/api/tracks/:trackId/favorite', authenticate, (req, res) => {
   const { isFavorite } = req.body;
-  db.run(`UPDATE tracks SET isFavorite = ? WHERE id = ?`, [isFavorite ? 1 : 0, req.params.trackId], (err) => {
-    if (err) return res.status(500).json({ error: err.message });
-    res.json({ success: true });
-  });
+  if (isFavorite) {
+    db.run(
+      `INSERT OR IGNORE INTO user_favorites (id, userId, trackId) VALUES (?, ?, ?)`,
+      [uuidv4(), req.userId, req.params.trackId],
+      (err) => {
+        if (err) return res.status(500).json({ error: err.message });
+        recordPlayback(req.params.trackId, 'like', req.userId);
+        res.json({ success: true, isFavorite: true });
+      }
+    );
+  } else {
+    db.run(
+      `DELETE FROM user_favorites WHERE userId = ? AND trackId = ?`,
+      [req.userId, req.params.trackId],
+      (err) => {
+        if (err) return res.status(500).json({ error: err.message });
+        recordPlayback(req.params.trackId, 'dislike', req.userId);
+        res.json({ success: true, isFavorite: false });
+      }
+    );
+  }
 });
 
-app.get('/api/favorites', (req, res) => {
-  db.all(`SELECT * FROM tracks WHERE isFavorite = 1 ORDER BY title`, (err, rows) => {
-    if (err) return res.status(500).json({ error: err.message });
-    res.json(rows || []);
-  });
+app.get('/api/favorites', authenticate, (req, res) => {
+  db.all(
+    `SELECT t.* FROM tracks t JOIN user_favorites uf ON t.id = uf.trackId WHERE uf.userId = ? ORDER BY t.title`,
+    [req.userId],
+    (err, rows) => {
+      if (err) return res.status(500).json({ error: err.message });
+      res.json(rows || []);
+    }
+  );
 });
 
-app.get('/api/recently-played', (req, res) => {
+app.get('/api/recently-played', authenticate, (req, res) => {
   db.all(
     `SELECT DISTINCT t.* FROM tracks t
-     JOIN recentlyPlayed rp ON t.id = rp.trackId
-     ORDER BY rp.playedAt DESC LIMIT 50`,
+     JOIN playback_events pe ON t.id = pe.trackId
+     WHERE pe.event = 'play' AND pe.userId = ?
+     GROUP BY t.id
+     ORDER BY MAX(pe.ts) DESC
+     LIMIT 50`,
+    [req.userId],
     (err, rows) => {
       if (err) return res.status(500).json({ error: err.message });
       res.json(rows || []);
@@ -608,9 +903,13 @@ app.get('/api/stats', (req, res) => {
 });
 
 // PLAY ENDPOINT (Stream audio)
-app.get('/api/play/:trackId', (req, res) => {
+app.get('/api/play/:trackId', authenticate, (req, res) => {
   db.get(`SELECT * FROM tracks WHERE id = ?`, [req.params.trackId], (err, row) => {
     if (err || !row) return res.status(404).json({ error: 'Track not found' });
+
+    db.run(`UPDATE tracks SET playCount = playCount + 1, lastPlayed = CURRENT_TIMESTAMP WHERE id = ?`, [req.params.trackId]);
+    db.run(`INSERT INTO recentlyPlayed (trackId) VALUES (?)`, [req.params.trackId]);
+    recordPlayback(req.params.trackId, 'play', req.userId);
 
     res.sendFile(row.filePath, (err) => {
       if (err) console.log('Play error:', err);
@@ -629,12 +928,22 @@ app.get('/api/download/:trackId', (req, res) => {
   });
 });
 
+// SKIP ENDPOINT
+app.get('/api/skip/:trackId', authenticate, (req, res) => {
+  recordPlayback(req.params.trackId, 'skip', req.userId);
+  res.json({ success: true });
+});
+
 // RECENTS ENDPOINT
-app.get('/api/recents', (req, res) => {
+app.get('/api/recents', authenticate, (req, res) => {
   db.all(
     `SELECT DISTINCT t.* FROM tracks t
-     JOIN recentlyPlayed rp ON t.id = rp.trackId
-     ORDER BY rp.playedAt DESC LIMIT 10`,
+     JOIN playback_events pe ON t.id = pe.trackId
+     WHERE pe.event = 'play' AND pe.userId = ?
+     GROUP BY t.id
+     ORDER BY MAX(pe.ts) DESC
+     LIMIT 10`,
+    [req.userId],
     (err, rows) => {
       if (err) return res.status(500).json({ error: err.message });
       res.json(rows || []);
@@ -642,20 +951,109 @@ app.get('/api/recents', (req, res) => {
   );
 });
 
-// SUGGESTIONS ENDPOINT (Based on genre and play history)
-app.get('/api/suggestions', (req, res) => {
+// SUGGESTIONS ENDPOINT (Taste-based: similar to recently played)
+app.get('/api/suggestions', authenticate, (req, res) => {
+  // 1. Get the user's recent tracks
   db.all(
     `SELECT DISTINCT t.* FROM tracks t
-     WHERE t.id NOT IN (
-       SELECT trackId FROM recentlyPlayed
-     )
-     ORDER BY RANDOM() LIMIT 15`,
+     JOIN playback_events pe ON t.id = pe.trackId
+     WHERE pe.event = 'play' AND pe.userId = ?
+     GROUP BY t.id
+     ORDER BY MAX(pe.ts) DESC
+     LIMIT 20`,
+    [req.userId],
+    (err, recentTracks) => {
+      if (err) return res.status(500).json({ error: err.message });
+
+      // 2. Build sets of genres/artists/albums from the recent tracks
+      const recentIds = new Set();
+      const genres = new Set();
+      const artists = new Set();
+      const albums = new Set();
+      recentTracks.forEach(t => {
+        recentIds.add(t.id);
+        if (t.genre) genres.add(t.genre);
+        if (t.artist) artists.add(t.artist);
+        if (t.album) albums.add(t.album);
+      });
+
+      // 3. Get all tracks and pick those that match the taste sets,
+      //    excluding the recent ones.
+      db.all(`SELECT * FROM tracks`, (err, allTracks) => {
+        if (err) return res.status(500).json({ error: err.message });
+
+        const suggestions = allTracks.filter(t => !recentIds.has(t.id) &&
+          (genres.has(t.genre) || artists.has(t.artist) || albums.has(t.album)));
+
+        // If we don't have enough, fill with random tracks not in recents
+        if (suggestions.length < 15) {
+          const remaining = allTracks.filter(t => !recentIds.has(t.id) && !suggestions.includes(t));
+          for (let i = 0; suggestions.length + remaining.length < 15 && i < remaining.length; i++) {
+            suggestions.push(remaining[i]);
+          }
+        }
+
+        res.json(suggestions.slice(0, 15));
+      });
+    }
+  );
+});
+
+// YOUTUBE FAVORITES ENDPOINTS
+app.get('/api/youtube-favorites', authenticate, (req, res) => {
+  db.all(
+    `SELECT * FROM user_youtube_favorites WHERE userId = ? ORDER BY addedAt DESC`,
+    [req.userId],
     (err, rows) => {
       if (err) return res.status(500).json({ error: err.message });
       res.json(rows || []);
     }
   );
 });
+
+app.post('/api/youtube-favorites', authenticate, (req, res) => {
+  const { youtubeVideoId, title, artist, thumbnail } = req.body;
+  if (!youtubeVideoId) return res.status(400).json({ error: 'youtubeVideoId required' });
+  db.run(
+    `INSERT OR IGNORE INTO user_youtube_favorites (id, userId, youtubeVideoId, title, artist, thumbnail) VALUES (?, ?, ?, ?, ?, ?)`,
+    [uuidv4(), req.userId, youtubeVideoId, title || null, artist || null, thumbnail || null],
+    (err) => {
+      if (err) return res.status(500).json({ error: err.message });
+      res.json({ success: true });
+    }
+  );
+});
+
+app.delete('/api/youtube-favorites/:youtubeVideoId', authenticate, (req, res) => {
+  db.run(
+    `DELETE FROM user_youtube_favorites WHERE userId = ? AND youtubeVideoId = ?`,
+    [req.userId, req.params.youtubeVideoId],
+    (err) => {
+      if (err) return res.status(500).json({ error: err.message });
+      res.json({ success: true });
+    }
+  );
+});
+
+// MOST PLAYED ENDPOINT
+app.get('/api/user/most-played', authenticate, (req, res) => {
+  db.all(
+    `SELECT t.*, COUNT(pe.id) as playCount, MAX(pe.ts) as lastPlayedAt
+     FROM tracks t
+     JOIN playback_events pe ON t.id = pe.trackId
+     WHERE pe.event = 'play' AND pe.userId = ?
+     GROUP BY t.id
+     ORDER BY playCount DESC, lastPlayedAt DESC
+     LIMIT 20`,
+    [req.userId],
+    (err, rows) => {
+      if (err) return res.status(500).json({ error: err.message });
+      res.json(rows || []);
+    }
+  );
+});
+
+app.get('/api/health', (req, res) => { res.json({ status: 'ok' }); });
 
 app.listen(PORT, () => {
   console.log(`\n🎵 Music Library API v5 (Multi-Source Discovery) running on http://localhost:${PORT}\n`);
