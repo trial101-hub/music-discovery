@@ -32,7 +32,7 @@ function YouTubePlayer({ videoId, onClose }) {
 }
 
 // ---- Auth Page ----
-function AuthPage({ mode, toggleMode, onLogin, onSignup, loading }) {
+function AuthPage({ mode, toggleMode, onLogin, onSignup, onGoogleAuth, googleClientId, loading }) {
   const [username, setUsername] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -54,6 +54,17 @@ function AuthPage({ mode, toggleMode, onLogin, onSignup, loading }) {
           <p>{mode === 'login' ? 'Sign in to your music library' : 'Join MusicBox to save your favorites, history, and YouTube tracks'}</p>
         </div>
 
+        {googleClientId && (
+          <>
+            <div className="auth-divider">
+              <span>Or continue with</span>
+            </div>
+            <div className="google-btn-container">
+              <div id="google-button-root"></div>
+            </div>
+          </>
+        )}
+
         <form onSubmit={handleSubmit} className="auth-form">
           {mode === 'signup' && (
             <>
@@ -67,10 +78,12 @@ function AuthPage({ mode, toggleMode, onLogin, onSignup, loading }) {
               </div>
             </>
           )}
-          <div className="auth-input-group">
-            <label>{mode === 'login' ? 'Username or Email' : 'Password'}</label>
-            <input type={mode === 'login' ? 'text' : 'password'} value={username && mode === 'login' ? username : ''} onChange={(e) => { if (mode === 'login') setUsername(e.target.value); else setPassword(e.target.value); }} required />
-          </div>
+          {mode === 'login' && (
+            <div className="auth-input-group">
+              <label>Username or Email</label>
+              <input type="text" value={username} onChange={(e) => setUsername(e.target.value)} required />
+            </div>
+          )}
           <div className="auth-input-group">
             <label>Password</label>
             <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} required />
@@ -96,6 +109,9 @@ function App() {
   const [token, setToken] = useState(localStorage.getItem('ml_token') || null);
   const [authMode, setAuthMode] = useState('login'); // 'login' | 'signup'
   const [authLoading, setAuthLoading] = useState(false);
+  const [googleLoaded, setGoogleLoaded] = useState(false);
+
+  const GOOGLE_CLIENT_ID = process.env.REACT_APP_GOOGLE_CLIENT_ID || '';
 
   // ---- App data state ----
   const [tracks, setTracks] = useState([]);
@@ -157,6 +173,22 @@ function App() {
     }
   };
 
+  const handleGoogleAuth = async (credential) => {
+    setAuthLoading(true);
+    try {
+      const res = await axios.post(`${API_URL}/auth/google`, { credential });
+      localStorage.setItem('ml_token', res.data.token);
+      setToken(res.data.token);
+      setUser(res.data.user);
+      setAuthMode('login');
+      await loadAllData();
+    } catch (err) {
+      showToast(err.response?.data?.error || 'Google sign-in failed', 'error');
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
   const handleLogout = () => {
     localStorage.removeItem('ml_token');
     setToken(null);
@@ -182,6 +214,48 @@ function App() {
         });
     }
   }, [token]);
+
+  // ---- Load Google Identity Services ----
+  useEffect(() => {
+    if (GOOGLE_CLIENT_ID && !googleLoaded) {
+      const script = document.createElement('script');
+      script.src = 'https://accounts.google.com/gsi/client';
+      script.async = true;
+      script.defer = true;
+      script.onload = () => setGoogleLoaded(true);
+      document.head.appendChild(script);
+      return () => {
+        document.head.removeChild(script);
+      };
+    }
+  }, [GOOGLE_CLIENT_ID, googleLoaded]);
+
+  // ---- Google Sign-In button rendering ----
+  useEffect(() => {
+    if (!GOOGLE_CLIENT_ID || !googleLoaded || !window.google) return;
+
+    window.onGoogleCredential = async (credentialResponse) => {
+      await handleGoogleAuth(credentialResponse.credential);
+    };
+
+    google.accounts.id.initialize({
+      client_id: GOOGLE_CLIENT_ID,
+      callback: (credentialResponse) => {
+        window.onGoogleCredential(credentialResponse);
+      },
+    });
+
+    google.accounts.id.renderButton(
+      document.getElementById('google-button-root'),
+      { theme: 'outline', size: 'large', width: '100%' }
+    );
+
+    return () => {
+      if (window.google) {
+        try { google.accounts.id.cancel(); } catch (e) {}
+      }
+    };
+  }, [GOOGLE_CLIENT_ID, googleLoaded]);
 
   // ---- Data loading ----
   useEffect(() => {
@@ -418,6 +492,8 @@ function App() {
           toggleMode={() => setAuthMode(authMode === 'login' ? 'signup' : 'login')}
           onLogin={handleLogin}
           onSignup={handleSignup}
+          onGoogleAuth={handleGoogleAuth}
+          googleClientId={GOOGLE_CLIENT_ID}
           loading={authLoading}
         />
       </div>
