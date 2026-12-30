@@ -233,17 +233,30 @@ const addUserIdToPlaybackEvents = () => {
 // Migration: add googleId column to existing users table
 const addGoogleIdColumn = () => {
   return new Promise((resolve) => {
-    db.run(`ALTER TABLE users ADD COLUMN googleId TEXT UNIQUE`, (err) => {
+    // Step 1: Add column without UNIQUE (allows existing rows)
+    db.run(`ALTER TABLE users ADD COLUMN googleId TEXT`, (err) => {
       if (err) {
         if (err.message.includes('duplicate column')) {
           console.log('✅ googleId column already exists');
+          resolve();
+          return;
         } else {
-          console.error('❌ Migration failed:', err.message);
+          console.error('❌ Migration failed (add column):', err.message);
+          resolve();
+          return;
         }
-      } else {
-        console.log('✅ Added googleId column to users table');
       }
-      resolve();
+      console.log('✅ Added googleId column to users table');
+      
+      // Step 2: Create unique index (allows NULLs, enforces uniqueness for non-NULL)
+      db.run(`CREATE UNIQUE INDEX IF NOT EXISTS idx_users_googleId ON users(googleId) WHERE googleId IS NOT NULL`, (err2) => {
+        if (err2) {
+          console.error('❌ Migration failed (unique index):', err2.message);
+        } else {
+          console.log('✅ Unique index on googleId created');
+        }
+        resolve();
+      });
     });
   });
 };
