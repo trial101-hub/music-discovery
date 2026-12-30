@@ -224,11 +224,23 @@ db.run(`ALTER TABLE playback_events ADD COLUMN userId TEXT`, (err) => {
 });
 
 // Migration: add googleId column to existing users table
-db.run(`ALTER TABLE users ADD COLUMN googleId TEXT UNIQUE`, (err) => {
-  if (err && !err.message.includes('duplicate column')) {
-    // Column already exists or other error — ignore
-  }
-});
+const addGoogleIdColumn = () => {
+  return new Promise((resolve) => {
+    db.run(`ALTER TABLE users ADD COLUMN googleId TEXT UNIQUE`, (err) => {
+      if (err) {
+        if (err.message.includes('duplicate column')) {
+          console.log('✅ googleId column already exists');
+        } else {
+          console.error('❌ Migration failed:', err.message);
+        }
+      } else {
+        console.log('✅ Added googleId column to users table');
+      }
+      resolve();
+    });
+  });
+};
+addGoogleIdColumn();
 
 // Record a playback event (play, skip, etc.)
 const recordPlayback = (trackId, event, userId = null) => {
