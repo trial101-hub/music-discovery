@@ -217,11 +217,18 @@ const initDB = () => {
 initDB();
 
 // Migration: add userId column to existing playback_events table
-db.run(`ALTER TABLE playback_events ADD COLUMN userId TEXT`, (err) => {
-  if (err && !err.message.includes('duplicate column')) {
-    // Column already exists or other error — ignore
-  }
-});
+const addUserIdToPlaybackEvents = () => {
+  return new Promise((resolve) => {
+    db.run(`ALTER TABLE playback_events ADD COLUMN userId TEXT`, (err) => {
+      if (err && !err.message.includes('duplicate column')) {
+        console.error('❌ Migration failed (playback_events userId):', err.message);
+      } else {
+        console.log('✅ playback_events userId column ready');
+      }
+      resolve();
+    });
+  });
+};
 
 // Migration: add googleId column to existing users table
 const addGoogleIdColumn = () => {
@@ -240,7 +247,22 @@ const addGoogleIdColumn = () => {
     });
   });
 };
-addGoogleIdColumn();
+
+// Start server after migrations complete
+const startServer = async () => {
+  await addUserIdToPlaybackEvents();
+  await addGoogleIdColumn();
+
+  app.listen(PORT, () => {
+    console.log(`\n🎵 Music Library API v5 (Multi-Source Discovery) running on http://localhost:${PORT}\n`);
+    console.log('Required API Keys:');
+    console.log('- SPOTIFY_CLIENT_ID, SPOTIFY_CLIENT_SECRET');
+    console.log('- YOUTUBE_API_KEY (optional)');
+    console.log('- LASTFM_API_KEY (optional)\n');
+  });
+};
+
+startServer();
 
 // Record a playback event (play, skip, etc.)
 const recordPlayback = (trackId, event, userId = null) => {
@@ -1079,11 +1101,3 @@ app.get('/api/user/most-played', authenticate, (req, res) => {
 });
 
 app.get('/api/health', (req, res) => { res.json({ status: 'ok' }); });
-
-app.listen(PORT, () => {
-  console.log(`\n🎵 Music Library API v5 (Multi-Source Discovery) running on http://localhost:${PORT}\n`);
-  console.log('Required API Keys:');
-  console.log('- SPOTIFY_CLIENT_ID, SPOTIFY_CLIENT_SECRET');
-  console.log('- YOUTUBE_API_KEY (optional)');
-  console.log('- LASTFM_API_KEY (optional)\n');
-});
