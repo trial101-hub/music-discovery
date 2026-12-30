@@ -475,7 +475,11 @@ app.post('/api/auth/google', async (req, res) => {
       }
     });
   } catch (err) {
-    res.status(401).json({ error: 'Invalid Google token' });
+    console.error('Google auth error:', err.message);
+    if (err.response) {
+      console.error('Google tokeninfo response:', err.response.status, err.response.data);
+    }
+    res.status(401).json({ error: 'Invalid Google token', detail: err.message });
   }
 });
 
