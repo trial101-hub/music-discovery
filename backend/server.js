@@ -14,9 +14,22 @@ const axios = require('axios');
 const app = express();
 const PORT = process.env.PORT || 5002;
 
-app.use(cors());
+const corsOptions = {
+  origin: process.env.FRONTEND_URL || 'http://localhost:3000',
+  credentials: true,
+  methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization'],
+};
+app.use(cors(corsOptions));
 app.use(express.json({ limit: '50mb' }));
 app.use(fileUpload({ limits: { fileSize: 500 * 1024 * 1024 } }));
+
+// COOP/COEP headers for Google Sign-In popup compatibility
+app.use((req, res, next) => {
+  res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
+  res.setHeader('Cross-Origin-Embedder-Policy', 'unsafe-none');
+  next();
+});
 
 const dbPath = path.join(__dirname, 'music_library.db');
 const db = new sqlite3.Database(dbPath, (err) => {
